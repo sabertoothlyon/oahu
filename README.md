@@ -1,5 +1,6 @@
-![Oʻahu Moped Ride](https://raw.githubusercontent.com/sabertoothlyon/portfolio/master/images/oahu.jpg)
 # Oʻahu Moped Ride
+
+![Oʻahu Moped Ride](https://raw.githubusercontent.com/sabertoothlyon/portfolio/master/images/oahu.jpg)
 
 A stylized low-poly Oʻahu to free-roam by moped.
 
