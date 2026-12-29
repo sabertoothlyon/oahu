@@ -1043,7 +1043,12 @@ var DIRT_LL = [
  [[-158.056,21.512],[-158.020,21.535],[-157.985,21.550],[-157.950,21.560]],
  [[-157.744,21.396],[-157.765,21.420],[-157.785,21.445],[-157.800,21.470]],
  [[-158.150,21.391],[-158.130,21.365],[-158.115,21.340],[-158.098,21.330]],
- [[-157.704,21.338],[-157.725,21.360],[-157.740,21.385],[-157.744,21.396]]
+ [[-157.704,21.338],[-157.725,21.360],[-157.740,21.385],[-157.744,21.396]],
+ [[-157.824,21.356],[-157.815,21.362],[-157.805,21.358],[-157.797,21.364],[-157.793,21.367]],
+ [[-157.670,21.296],[-157.662,21.304],[-157.668,21.310],[-157.658,21.312]],
+ [[-158.086,21.612],[-158.078,21.624],[-158.072,21.618],[-158.066,21.635]],
+ [[-158.238,21.572],[-158.252,21.564],[-158.262,21.570],[-158.270,21.572]],
+ [[-157.845,21.518],[-157.838,21.528],[-157.848,21.536],[-157.856,21.534]]
 ];
 var roads = [];
 var roadGrid = {};   /* cell key -> [sample] */
@@ -4156,6 +4161,53 @@ function animate() {
 }
 
 /* ---------- build the island ---------- */
+
+/* Scenic-reveal level design (trail-lengthening reel): occluding
+   vegetation walls hide the vista on approach, switchback spurs bend
+   across the slope, and a pull-off disc + photo marker opens the view. */
+var VISTAS = [
+  { name:"Pali Lookout", lon:-157.793, lat:21.367, hide:[-157.815,21.360] },
+  { name:"Makapuʻu", lon:-157.658, lat:21.312, hide:[-157.670,21.300] },
+  { name:"Waimea Bay", lon:-158.066, lat:21.635, hide:[-158.080,21.620] },
+  { name:"Kaʻena Point", lon:-158.270, lat:21.572, hide:[-158.250,21.565] },
+  { name:"Kualoa Pali", lon:-157.845, lat:21.518, hide:[-157.852,21.505] },
+  { name:"Diamond Head", lon:-157.806, lat:21.264, hide:[-157.795,21.272] }
+];
+function buildVistas() {
+  var wallGeo = new THREE.ConeGeometry(3.2, 9, 7); wallGeo.translate(0, 4.5, 0);
+  paintGeo(wallGeo, 0x2c5a30);
+  var wallMat = new THREE.MeshStandardMaterial({ vertexColors:true, roughness:0.95, flatShading:true });
+  var spots = [];
+  VISTAS.forEach(function (v) {
+    var p = LL(v.lon, v.lat), hp = LL(v.hide[0], v.hide[1]);
+    v.x = p.x; v.z = p.z;
+    /* vegetation wall arc on the approach side, gap at the pull-off */
+    for (var i = 0; i < 26; i++) {
+      var a = Math.atan2(hp.x - p.x, hp.z - p.z) + (i / 25 - 0.5) * 1.9;
+      var r = 46 + (i % 3) * 13;
+      var wx = p.x + Math.sin(a) * r, wz = p.z + Math.cos(a) * r;
+      if (coastDist(wx, wz) < 6) continue;
+      spots.push({ x:wx, z:wz, h:heightAt(wx, wz) });
+    }
+    /* pull-off disc + photo marker ring */
+    var gy = Math.max(heightAt(p.x, p.z), 1.2);
+    var disc = new THREE.Mesh(new THREE.CircleGeometry(9, 20),
+      new THREE.MeshStandardMaterial({ color:0xc9a86a, roughness:1 }));
+    disc.rotation.x = -Math.PI / 2; disc.position.set(p.x, gy + 0.35, p.z);
+    disc.receiveShadow = true; scene.add(disc);
+    var ringM = new THREE.Mesh(new THREE.TorusGeometry(3.4, 0.28, 8, 28),
+      new THREE.MeshStandardMaterial({ color:0xffd166, emissive:0x8a5a00, roughness:0.4 }));
+    ringM.position.set(p.x, gy + 4.2, p.z); scene.add(ringM);
+    v.ring = ringM;
+  });
+  var inst = new THREE.InstancedMesh(wallGeo, wallMat, Math.max(spots.length, 1));
+  spots.forEach(function (sp, i) {
+    var sc = 1.1 + (i % 5) * 0.22;
+    setInst(inst, i, sp.x, sp.h - 0.6, sp.z, i * 1.7, sc, sc * 1.25, sc);
+  });
+  inst.count = spots.length; inst.castShadow = true;
+  inst.computeBoundingSphere(); scene.add(inst);
+}
 function buildWorld() {
   var stages = [
     ["Shaping the bigger island…", buildTerrain],
@@ -4170,6 +4222,7 @@ function buildWorld() {
       });
     }],
     ["Planting palms…", buildScatter],
+    ["Hiding the vistas…", buildVistas],
     ["Raising Waikīkī…", buildTowns],
     ["Painting the signs…", function () {
       buildStreetFurniture(ringRoadRef);
