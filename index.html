@@ -1192,7 +1192,7 @@ function buildRoad(waypointsLL, opts) {
   return road;
 }
 
-function nearestRoad(x, z) {
+function nearestRoad(x, z, out) {
   var cx = Math.floor(x / ROAD_CELL), cz = Math.floor(z / ROAD_CELL);
   var best = null, bestD = 1e9;
   for (var ix = cx - 1; ix <= cx + 1; ix++) {
@@ -1201,23 +1201,32 @@ function nearestRoad(x, z) {
       if (!cell) continue;
       for (var i = 0; i < cell.length; i++) {
         var s = cell[i];
-        var d = Math.hypot(s.x - x, s.z - z);
-        if (d < bestD) { bestD = d; best = s; }
+        var ddx = s.x - x, ddz = s.z - z, d2 = ddx * ddx + ddz * ddz;
+        if (d2 < bestD) { bestD = d2; best = s; }
       }
     }
   }
-  return best ? { sample:best, dist:bestD } : null;
+  if (!best) return null;
+  out = out || {};
+  out.sample = best; out.dist = Math.sqrt(bestD);
+  return out;
 }
 /* ground under a point: road deck if on a road, else terrain */
-function groundAt(x, z) {
-  var nr = nearestRoad(x, z);
+var _nrScratch = {};
+function groundAt(x, z, out) {
+  var nr = nearestRoad(x, z, _nrScratch);
   var terr = heightAt(x, z);
-  if (nr && nr.dist < 4.7) return { y: nr.sample.y, onRoad: true, terrY: terr };
+  out = out || {};
+  out.terrY = terr;
+  if (nr && nr.dist < 4.7) { out.y = nr.sample.y; out.onRoad = true; return out; }
+  out.onRoad = false;
   if (nr && nr.dist < 8.4) {
     var t = (nr.dist - 4.7) / 3.7;
-    return { y: lerp(nr.sample.y, terr, t * t), onRoad: false, terrY: terr };
+    out.y = lerp(nr.sample.y, terr, t * t);
+    return out;
   }
-  return { y: terr, onRoad: false, terrY: terr };
+  out.y = terr;
+  return out;
 }
 
 /* ---------- colliders (buildings, lighthouse, signs) ---------- */
@@ -1230,8 +1239,9 @@ function addCollider(x, z, r) {
   (colliderGrid[key] = colliderGrid[key] || []).push(c);
   return c;
 }
-function collidersNear(x, z) {
-  var cx = Math.floor(x / 26), cz = Math.floor(z / 26), out = [];
+function collidersNear(x, z, out) {
+  var cx = Math.floor(x / 26), cz = Math.floor(z / 26);
+  out = out || []; out.length = 0;
   for (var ix = cx - 1; ix <= cx + 1; ix++)
     for (var iz = cz - 1; iz <= cz + 1; iz++) {
       var cell = colliderGrid[ix + "," + iz];
@@ -2442,21 +2452,21 @@ function buildTraffic(ringRoad) {
       s: (i / 40) * ringRoad.length + 220 + rand(-90, 90),
       dir: i % 3 === 2 ? -1 : 1,
       speed: rand(29, 42), baseSpeed: rand(30, 43),
-      radius: car.userData.radius, isBus: isBus, eligible: true
+      radius: car.userData.radius, isBus: isBus, eligible: true, skipAcc: 0, placed: false
     });
   }
 }
-function roadSampleAt(road, s) {
+function roadSampleAt(road, s, out) {
   var n = road.samples.length - 1;
   var wrapped = ((s % road.length) + road.length) % road.length;
   var f = (wrapped / road.length) * n;
   var i = Math.floor(f) % n, j = (i + 1) % road.samples.length;
   var t = f - Math.floor(f);
   var a = road.samples[i], b = road.samples[j];
-  return {
-    x: lerp(a.x, b.x, t), z: lerp(a.z, b.z, t), y: lerp(a.y, b.y, t),
-    tx: lerp(a.tx, b.tx, t), tz: lerp(a.tz, b.tz, t)
-  };
+  out = out || {};
+  out.x = lerp(a.x, b.x, t); out.z = lerp(a.z, b.z, t); out.y = lerp(a.y, b.y, t);
+  out.tx = lerp(a.tx, b.tx, t); out.tz = lerp(a.tz, b.tz, t);
+  return out;
 }
 
 /* ---------- birds (boids) + ʻiwa ---------- */
@@ -2618,8 +2628,10 @@ function spawnParticle(x, y, z, vx, vy, vz, life, size, hex, alpha, grow, grav) 
   p.life = life; p.maxLife = life; p.size = size; p.grow = grow || 0;
   p.r = _pc.r; p.g = _pc.g; p.b = _pc.b; p.a0 = alpha; p.grav = grav || 0;
 }
+var _particlesWereActive = false;
 function updateParticles(dt) {
   if (!particlePool) return;
+  var anyAlive = false;
   var pos = particlePool.geo.attributes.position.array;
   var col = particlePool.geo.attributes.aColor.array;
   var size = particlePool.geo.attributes.aSize.array;
@@ -2627,6 +2639,7 @@ function updateParticles(dt) {
   for (var i = 0; i < particlePool.max; i++) {
     var p = particlePool.items[i];
     if (p.life > 0) {
+      anyAlive = true;
       p.life -= dt;
       p.vy -= p.grav * dt;
       p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
@@ -2638,10 +2651,15 @@ function updateParticles(dt) {
     size[i] = p.size;
     alpha[i] = p.a0 * Math.min(1, t * 2.2) * (p.life > 0 ? 1 : 0);
   }
-  particlePool.geo.attributes.position.needsUpdate = true;
-  particlePool.geo.attributes.aColor.needsUpdate = true;
-  particlePool.geo.attributes.aSize.needsUpdate = true;
-  particlePool.geo.attributes.aAlpha.needsUpdate = true;
+  /* one final upload after the last particle dies, then stay off the GPU
+     bus entirely while the pool is idle (start card, photo mode) */
+  if (anyAlive || _particlesWereActive) {
+    particlePool.geo.attributes.position.needsUpdate = true;
+    particlePool.geo.attributes.aColor.needsUpdate = true;
+    particlePool.geo.attributes.aSize.needsUpdate = true;
+    particlePool.geo.attributes.aAlpha.needsUpdate = true;
+  }
+  _particlesWereActive = anyAlive;
 }
 function burst(x, y, z, hex, count, speed) {
   for (var i = 0; i < count; i++) {
@@ -2798,8 +2816,11 @@ function initAudio() {
   var windSrc = noiseSource();
   windSrc.connect(windFilter); windSrc.start();
 }
+var MAX_BLIP_VOICES = 12; /* voice limiting: one-shots never stack unbounded */
 function audioBlip(freqA, freqB, dur, gainVal, type) {
   if (!AU.ctx || !G.soundOn) return;
+  if ((AU.voices || 0) >= MAX_BLIP_VOICES) return; /* drop, don't queue */
+  AU.voices = (AU.voices || 0) + 1;
   var ctx = AU.ctx, t = ctx.currentTime;
   var osc = ctx.createOscillator(), gain = ctx.createGain();
   osc.type = type || "sine";
@@ -2808,6 +2829,7 @@ function audioBlip(freqA, freqB, dur, gainVal, type) {
   gain.gain.setValueAtTime(gainVal, t);
   gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
   osc.connect(gain); gain.connect(AU.master);
+  osc.onended = function () { AU.voices--; osc.disconnect(); gain.disconnect(); };
   osc.start(t); osc.stop(t + dur + 0.02);
 }
 function hornSound() {
@@ -2819,12 +2841,20 @@ function chimeSound() {
     setTimeout(function () { audioBlip(f, f, 0.5, 0.07, "sine"); }, i * 115);
   });
 }
+var _lastThudAt = -9;
 function thudSound(strength) {
+  /* collisions can retrigger every physics substep; one thud per 90ms */
+  if (G.elapsed - _lastThudAt < 0.09) return;
+  _lastThudAt = G.elapsed;
   audioBlip(96, 44, 0.22, clamp(0.05 + strength * 0.012, 0.05, 0.2), "sine");
 }
-var shoreDistCache = 60, shoreTimer = 0;
+var shoreDistCache = 60, shoreTimer = 0, audioTimer = 0;
 function updateAudio(dt, throttle) {
   if (!AU.ctx) return;
+  audioTimer -= dt;
+  if (audioTimer > 0) return;
+  dt = 0.05 - audioTimer; /* accumulated interval, for timers/chirp odds */
+  audioTimer = 0.05;
   var t = AU.ctx.currentTime;
   var speedRatio = clamp(Math.abs(player.speed) / 62, 0, 1);
   var rpm = 0.16 + speedRatio * 0.84 + (throttle ? 0.1 : 0);
@@ -3724,9 +3754,33 @@ document.getElementById("btnStart").addEventListener("click", startRide);
 /* ---------- player physics ---------- */
 var exhaustTimer = 0, dustTimer = 0, oceanToastAt = -99;
 var _exhaustTip = new THREE.Vector3();
+var _groundA = {}, _groundB = {}, _nearColliders = [];
+/* Swept segment-vs-circle (CCD): closest point on the step's travel segment
+   to a collider center. Top speed 82 u/s at the 1/30 substep cap moves
+   ~2.7u/step, so a full tunnel through even the smallest collider
+   (r 1.1 + 0.95) can't happen, but a grazing pass can clip through its
+   edge between samples; the swept test catches that for ~10 flops. */
+function sweptHit(px, pz, qx, qz, cx, cz, minDist) {
+  var dx = px - cx, dz = pz - cz;
+  var d02 = dx * dx + dz * dz, min2 = minDist * minDist;
+  if (d02 < min2) { /* started inside: push straight out, as before */
+    var d0 = Math.sqrt(d02);
+    if (d0 < 0.001) return { x: cx + minDist, z: cz };
+    return { x: cx + dx / d0 * minDist, z: cz + dz / d0 * minDist };
+  }
+  var vx = qx - px, vz = qz - pz;
+  var a = vx * vx + vz * vz;
+  if (a < 1e-9) return null;
+  var b = 2 * (dx * vx + dz * vz);
+  var disc = b * b - 4 * a * (d02 - min2);
+  if (disc < 0) return null;
+  var t = (-b - Math.sqrt(disc)) / (2 * a); /* first entry point on the circle */
+  if (t < 0 || t > 1) return null;
+  return { x: px + vx * t, z: pz + vz * t };
+}
 function stepPlayer(dt) {
   var steer = (input.left ? 1 : 0) - (input.right ? 1 : 0);
-  var ground = groundAt(player.pos.x, player.pos.z);
+  var ground = groundAt(player.pos.x, player.pos.z, _groundA);
   var dCoast = coastDist(player.pos.x, player.pos.z);
   var surface = "road";
   if (!ground.onRoad) {
@@ -3741,7 +3795,7 @@ function stepPlayer(dt) {
   var maxSpeed = surface === "road" ? 68 : surface === "grass" ? 34 : surface === "sand" ? 20 : 10;
 
   var fx = Math.sin(player.heading), fz = Math.cos(player.heading);
-  var ahead = groundAt(player.pos.x + fx * 4.5, player.pos.z + fz * 4.5);
+  var ahead = groundAt(player.pos.x + fx * 4.5, player.pos.z + fz * 4.5, _groundB);
   var slope = clamp((ahead.y - ground.y) / 4.5, -0.85, 0.85);
   player.slope = slope;
 
@@ -3776,34 +3830,40 @@ function stepPlayer(dt) {
   player.steerVis = lerp(player.steerVis, steer, dt * 7);
 
   fx = Math.sin(player.heading); fz = Math.cos(player.heading);
+  var prevX = player.pos.x, prevZ = player.pos.z;
   player.pos.x = clamp(player.pos.x + fx * player.speed * dt, -4400, 4400);
   player.pos.z = clamp(player.pos.z + fz * player.speed * dt, -3500, 3500);
 
-  /* gentle collisions: buildings, signs, lighthouse */
-  collidersNear(player.pos.x, player.pos.z).forEach(function (c) {
-    var dx = player.pos.x - c.x, dz = player.pos.z - c.z;
-    var dist = Math.hypot(dx, dz), minDist = c.r + 0.95;
-    if (dist > 0.001 && dist < minDist) {
-      player.pos.x = c.x + dx / dist * minDist;
-      player.pos.z = c.z + dz / dist * minDist;
+  /* gentle collisions: buildings, signs, lighthouse (swept, see sweptHit).
+     Query at the segment midpoint so both ends' grid cells are covered. */
+  var near = collidersNear((prevX + player.pos.x) / 2, (prevZ + player.pos.z) / 2, _nearColliders);
+  for (var ci = 0; ci < near.length; ci++) {
+    var c = near[ci];
+    var hit = sweptHit(prevX, prevZ, player.pos.x, player.pos.z, c.x, c.z, c.r + 0.95);
+    if (hit) {
+      player.pos.x = hit.x; player.pos.z = hit.z;
       if (Math.abs(player.speed) > 6) { thudSound(Math.abs(player.speed)); G.shake = Math.min(0.5, Math.abs(player.speed) * 0.02); }
       player.speed *= 0.42;
     }
-  });
-  /* traffic bump */
-  traffic.forEach(function (car) {
-    if (!car.eligible) return;
-    var dx = player.pos.x - car.group.position.x, dz = player.pos.z - car.group.position.z;
-    var dist = Math.hypot(dx, dz), minDist = car.radius + 0.9;
-    if (dist > 0.001 && dist < minDist) {
-      player.pos.x = car.group.position.x + dx / dist * minDist;
-      player.pos.z = car.group.position.z + dz / dist * minDist;
+  }
+  /* traffic bump: 40 cars, linear scan with cheap axis reject beats a
+     per-frame grid rebuild at this count; swept like the colliders */
+  for (var ti = 0; ti < traffic.length; ti++) {
+    var car = traffic[ti];
+    if (!car.eligible) continue;
+    var minDist = car.radius + 0.9;
+    var cdx = player.pos.x - car.group.position.x, cdz = player.pos.z - car.group.position.z;
+    if (cdx > minDist + 3 || cdx < -minDist - 3 || cdz > minDist + 3 || cdz < -minDist - 3) continue;
+    var thit = sweptHit(prevX, prevZ, player.pos.x, player.pos.z,
+      car.group.position.x, car.group.position.z, minDist);
+    if (thit) {
+      player.pos.x = thit.x; player.pos.z = thit.z;
       if (Math.abs(player.speed) > 5) { thudSound(Math.abs(player.speed)); G.shake = Math.min(0.55, Math.abs(player.speed) * 0.022); }
       player.speed *= 0.38;
     }
-  });
+  }
 
-  var ground2 = groundAt(player.pos.x, player.pos.z);
+  var ground2 = groundAt(player.pos.x, player.pos.z, _groundB);
   var targetY = surface === "water" ? Math.max(ground2.y, -0.28) : ground2.y;
   player.groundY = targetY;
   player.pos.y += (targetY - player.pos.y) * Math.min(1, dt * 11);
@@ -3867,17 +3927,32 @@ function stepPlayer(dt) {
   }
 
   /* landmark collection */
-  LANDMARKS.forEach(function (lm) {
-    if (lm.got) return;
-    if (Math.hypot(player.pos.x - lm.x, player.pos.z - lm.z) < 108) collectLandmark(lm);
-  });
+  for (var li = 0; li < LANDMARKS.length; li++) {
+    var lm = LANDMARKS[li];
+    if (lm.got) continue;
+    var ldx = player.pos.x - lm.x, ldz = player.pos.z - lm.z;
+    if (ldx * ldx + ldz * ldz < 108 * 108) collectLandmark(lm);
+  }
 }
 
 /* ---------- world updates ---------- */
+var _carSample = {};
 function updateTraffic(dt) {
-  traffic.forEach(function (car) {
-    if (!car.eligible) { car.group.visible = false; return; }
-    var sample = roadSampleAt(car.road, car.s);
+  for (var tci = 0; tci < traffic.length; tci++) {
+    var car = traffic[tci];
+    if (!car.eligible) { car.group.visible = false; continue; }
+    /* far cars are invisible past 1300; advance them at 4Hz with the
+       accumulated dt instead of sampling the road twice every frame.
+       200u of margin vs worst closing speed (~125 u/s * 0.25s = 31u). */
+    if (car.placed) {
+      var fdx = car.group.position.x - player.pos.x, fdz = car.group.position.z - player.pos.z;
+      if (fdx * fdx + fdz * fdz > 1500 * 1500) {
+        car.skipAcc += dt;
+        if (car.skipAcc < 0.25) continue;
+        dt = car.skipAcc; car.skipAcc = 0;
+      } else car.skipAcc = 0;
+    }
+    var sample = roadSampleAt(car.road, car.s, _carSample);
     var fx = sample.tx * car.dir, fz = sample.tz * car.dir;
     var targetSpeed = car.baseSpeed;
     var toPlayerX = player.pos.x - car.group.position.x;
@@ -3889,18 +3964,21 @@ function updateTraffic(dt) {
     }
     car.speed += clamp(targetSpeed - car.speed, -17 * dt, 9 * dt);
     car.s += car.dir * car.speed * dt;
-    sample = roadSampleAt(car.road, car.s);
+    sample = roadSampleAt(car.road, car.s, _carSample);
     fx = sample.tx * car.dir; fz = sample.tz * car.dir;
     var rx = -fz, rz = fx;
     car.group.position.set(sample.x + rx * 2.0, sample.y, sample.z + rz * 2.0);
-    car.group.visible = Math.hypot(car.group.position.x - player.pos.x,
-      car.group.position.z - player.pos.z) < 1300;
+    car.placed = true;
+    var vdx = car.group.position.x - player.pos.x, vdz = car.group.position.z - player.pos.z;
+    car.group.visible = vdx * vdx + vdz * vdz < 1300 * 1300;
     car.group.rotation.y = Math.atan2(fx, fz);
-    car.group.userData.wheels.forEach(function (wheel) {
-      wheel.rotation.order = "YXZ";
-      wheel.rotation.x += car.speed * dt / 0.62;
-    });
-  });
+    var wheels = car.group.userData.wheels;
+    for (var wi = 0; wi < wheels.length; wi++) {
+      wheels[wi].rotation.order = "YXZ";
+      wheels[wi].rotation.x += car.speed * dt / 0.62;
+    }
+    dt = arguments[0]; /* restore frame dt after a far car's accumulated step */
+  }
 }
 var _birdM = new THREE.Matrix4(), _birdQ = new THREE.Quaternion(), _birdE = new THREE.Euler(),
     _birdS = new THREE.Vector3(2.3, 2.3, 2.3), _birdV = new THREE.Vector3();
@@ -3911,12 +3989,15 @@ function updateBirds(dt) {
     birds.forEach(function (other) {
       if (other === bird || other.flock !== bird.flock) return;
       var dx = other.pos.x - bird.pos.x, dy = other.pos.y - bird.pos.y, dz = other.pos.z - bird.pos.z;
-      var dist = Math.hypot(dx, dy, dz);
-      if (dist < 155) {
+      var dist2 = dx * dx + dy * dy + dz * dz;
+      if (dist2 < 155 * 155) {
         cx += other.pos.x; cy += other.pos.y; cz += other.pos.z;
         ax += other.vel.x; ay += other.vel.y; az += other.vel.z;
         mates++;
-        if (dist < 17 && dist > 0.01) { sx -= dx / dist * (17 - dist); sy -= dy / dist * (17 - dist); sz -= dz / dist * (17 - dist); }
+        if (dist2 < 17 * 17 && dist2 > 0.0001) {
+          var dist = Math.sqrt(dist2);
+          sx -= dx / dist * (17 - dist); sy -= dy / dist * (17 - dist); sz -= dz / dist * (17 - dist);
+        }
       }
     });
     var steerX = 0, steerY = 0, steerZ = 0;
@@ -3953,8 +4034,12 @@ function updateBirds(dt) {
     iwa.mesh.rotation.set(0, Math.atan2(-Math.sin(ang), Math.cos(ang)) + Math.PI, REDUCED_MOTION ? 0 : Math.sin(G.elapsed * 1.7 + iwa.phase) * 0.16);
   });
 }
+var _cloudTimer = 0, _cloudAcc = 0;
 function updateAmbient(dt) {
-  if (cloudInst) {
+  _cloudAcc += dt; _cloudTimer -= dt;
+  if (cloudInst && _cloudTimer <= 0) {
+    _cloudTimer = 1 / 30;
+    dt = _cloudAcc; _cloudAcc = 0;
     cloudPuffs.forEach(function (puff, i) {
       if (puff.cloud.movedAt !== G.elapsed) {
         puff.cloud.movedAt = G.elapsed;
@@ -3966,6 +4051,7 @@ function updateAmbient(dt) {
         0, puff.sx, puff.sy, puff.sz);
     });
     cloudInst.instanceMatrix.needsUpdate = true;
+    dt = arguments[0];
   }
   boats.forEach(function (boat) {
     if (boat.lamp) return;
@@ -4051,15 +4137,22 @@ function updateCamera(dt) {
 
 /* ---------- HUD ---------- */
 var placeTimer = 0, mapTimer = 0, lastMinuteShown = -1;
+var _hudSpeed = null, _hudArrow = null, _hudGuide = null, _lastSpeedShown = -1;
 function updateHud(dt) {
-  document.getElementById("speedVal").textContent = Math.round(Math.abs(player.speed) * 0.62);
+  if (!_hudSpeed) {
+    _hudSpeed = document.getElementById("speedVal");
+    _hudArrow = document.getElementById("guideArrow");
+    _hudGuide = document.getElementById("guideText");
+  }
+  var speedShown = Math.round(Math.abs(player.speed) * 0.62);
+  if (speedShown !== _lastSpeedShown) { _lastSpeedShown = speedShown; _hudSpeed.textContent = speedShown; }
   if (G.beamTarget) {
     var dx = G.beamTarget.x - player.pos.x, dz = G.beamTarget.z - player.pos.z;
     var dist = Math.hypot(dx, dz);
     var relative = Math.atan2(dx, dz) - player.heading;
-    document.getElementById("guideArrow").style.transform =
+    _hudArrow.style.transform =
       "rotate(" + (-relative * 180 / Math.PI) + "deg)";
-    document.getElementById("guideText").textContent =
+    _hudGuide.textContent =
       G.beamTarget.name + " · " + (dist * MILES_PER_UNIT).toFixed(1) + " mi";
   }
   placeTimer -= dt;
@@ -4241,6 +4334,15 @@ function buildWorld() {
       buildMinimapStatic();
       buildCards();
       drawMinimap();
+    }],
+    ["Warming up shaders…", function () {
+      camera.position.set(player.pos.x - 14, player.pos.y + 7, player.pos.z + 12);
+      camTargetSmooth.set(player.pos.x, player.pos.y + 2.1, player.pos.z);
+      camera.lookAt(camTargetSmooth);
+      try {
+        renderer.compile(scene, camera);
+        renderer.render(scene, camera);
+      } catch (e) { /* precompile is best-effort; first frames still work */ }
     }]
   ];
   var btn = document.getElementById("btnStart");
