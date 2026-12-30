@@ -332,6 +332,7 @@
     <button class="chipBtn" id="btnFps" type="button" aria-pressed="false">FPS counter</button>
     <button class="chipBtn" id="btnCullDebug" type="button" aria-pressed="false">Culling debug</button>
     <button class="chipBtn on" id="btnSound2" type="button" aria-pressed="true">Sound on</button>
+    <button class="chipBtn on" id="btnTrails" type="button" aria-pressed="true">Tire trails: On</button>
   </div>
 
   <h3>How to ride</h3>
@@ -341,7 +342,7 @@
     <li><b>Look back (L)</b>, <b>horn (H)</b>, <b>back to road (R)</b> if you end up in the surf.</li>
     <li>Ride near a gold ring to collect that landmark's postcard. Tap a gold minimap pin — or an uncollected postcard — for a guide beam.</li>
     <li><b>Fast travel:</b> once a postcard is collected, tap its green minimap pin or its postcard to warp there. Warping cancels any delivery run in progress.</li>
-    <li>Off-road, sand, and shallow water slow you down. Bumps are gentle; there is no crash screen.</li>
+    <li>Off-road, sand, mud, and shallow water slow you down — sand drags, rain turns dirt to mud. Your rear tire leaves a fading rut with little berms in sand, dirt, and mud (toggle: Quality → Tire trails). Bumps are gentle; there is no crash screen.</li>
     <li><b>Culling debug</b> (Quality, above) shows the chunking that keeps the big island smooth: boundaries on the terrain and minimap, green inside your view cone, amber active off-screen, dim culled, with live drawn-vs-total counts.</li>
   </ul>
 
@@ -1165,7 +1166,7 @@ function buildRoad(waypointsLL, opts) {
     polygonOffset:true, polygonOffsetFactor:-2
   }), 13);
 
-  var road = { curve:curve, samples:samples, length:length, closed:!!opts.closed, width:width, name:opts.name || "road" };
+  var road = { curve:curve, samples:samples, length:length, closed:!!opts.closed, width:width, dirt:!!opts.dirt, name:opts.name || "road" };
   roads.push(road);
   samples.forEach(function (s) {
     s.road = road;
@@ -1218,6 +1219,7 @@ function groundAt(x, z, out) {
   var terr = heightAt(x, z);
   out = out || {};
   out.terrY = terr;
+  out.dirtRoad = !!(nr && nr.dist < 4.7 && nr.sample.road && nr.sample.road.dirt);
   if (nr && nr.dist < 4.7) { out.y = nr.sample.y; out.onRoad = true; return out; }
   out.onRoad = false;
   if (nr && nr.dist < 8.4) {
@@ -2732,7 +2734,7 @@ function buildLandmarks() {
 /* ---------- game state ---------- */
 var G = {
   started: false, photo: false, timeH: 16.6, autoTime: true,
-  qualityHigh: true, showFps: false, cullDebug: false, soundOn: true, cruise: false,
+  qualityHigh: true, showFps: false, cullDebug: false, soundOn: true, cruise: false, trailsOn: true,
   weatherOn: false, weatherPhase: "off", weatherT: 0, rainAmt: 0, rainbowAmt: 0,
   beamTarget: null, delivery: null, stylePoints: 0, postcards: 0,
   night: 0, dayFactor: 1, shake: 0, elapsed: 0
@@ -3613,6 +3615,7 @@ document.getElementById("btnQuality").addEventListener("click", function () {
   toast(G.qualityHigh ? "Quality: High" : "Quality: Low",
     G.qualityHigh ? "Full shadows, scatter, and view distance" : "Lighter shadows and scatter, shorter view distance, smoother riding");
 });
+document.getElementById("btnTrails").addEventListener("click", function () { setTrails(!G.trailsOn); });
 document.getElementById("btnFps").addEventListener("click", function () {
   G.showFps = !G.showFps;
   syncToggle("btnFps", G.showFps);
@@ -3681,6 +3684,7 @@ document.getElementById("minimap").addEventListener("pointerdown", function (e) 
 
 /* ---------- ride start / reset ---------- */
 function placePlayerAt(sample, heading) {
+  trailLast = null; /* warp/reset must not draw a rut across the island */
   player.pos.set(sample.x, sample.y, sample.z);
   player.heading = heading;
   player.speed = 0;
@@ -3751,6 +3755,133 @@ function startRide() {
 }
 document.getElementById("btnStart").addEventListener("click", startRide);
 
+
+/* ---------- deformable tire trails (own lightweight take) ----------
+   Inspired by the GroundsJS idea (maxliebscher/GroundsJS, Apache-2.0,
+   forked to sabertoothlyon/GroundsJS) — no code copied. Instead of a
+   render-target heightfield over the whole island, the rear wheel lays
+   a pooled decal ribbon: a dark sunken rut flanked by pale raised berms,
+   draped on groundAt() so it hugs sand, dirt roads and mud. One draw
+   call, preallocated ring buffer, no per-frame allocation.
+   Caps: 700 segments (~1.4u apart = ~980u of trail), 14 verts/segment,
+   fade refreshed at 4Hz. Sand fades fastest, mud lingers longest. */
+var TRAIL_MAX = 700, TRAIL_ACROSS = 7;
+var TRAIL_OFF = [-1.08, -0.80, -0.42, 0, 0.42, 0.80, 1.08];
+var TRAIL_LIFT = [0.03, 0.13, 0.045, 0.035, 0.045, 0.13, 0.03];
+var TRAIL_ALPHA = [0, 0.5, 0.72, 0.82, 0.72, 0.5, 0];
+var TRAIL_STYLE = {
+  sand: { rut:[0.62,0.48,0.28], berm:[0.98,0.90,0.68], fade0:26, fade1:55 },
+  dirt: { rut:[0.34,0.25,0.16], berm:[0.66,0.52,0.36], fade0:48, fade1:95 },
+  mud:  { rut:[0.20,0.14,0.09], berm:[0.42,0.32,0.22], fade0:65, fade1:120 }
+};
+var trailMesh = null, trailCursor = 0, trailLast = null, trailFadeTimer = 0;
+var trailBirth = new Float32Array(TRAIL_MAX);
+var trailLife = new Float32Array(TRAIL_MAX * 2); /* fade0, fade1 per segment */
+var trailActive = 0;
+var _trailGround = {};
+function ensureTrailMesh() {
+  if (trailMesh) return;
+  var verts = TRAIL_MAX * TRAIL_ACROSS * 2;
+  var pos = new Float32Array(verts * 3);
+  var col = new Float32Array(verts * 4);
+  for (var i = 0; i < verts; i++) pos[i * 3 + 1] = -300;
+  var idx = new Uint32Array(TRAIL_MAX * (TRAIL_ACROSS - 1) * 6);
+  var k = 0;
+  for (var seg = 0; seg < TRAIL_MAX; seg++) {
+    var base = seg * TRAIL_ACROSS * 2;
+    for (var a = 0; a < TRAIL_ACROSS - 1; a++) {
+      var v0 = base + a, v1 = base + TRAIL_ACROSS + a;
+      idx[k++] = v0; idx[k++] = v1; idx[k++] = v0 + 1;
+      idx[k++] = v0 + 1; idx[k++] = v1; idx[k++] = v1 + 1;
+    }
+  }
+  var geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute("color", new THREE.BufferAttribute(col, 4));
+  geo.setIndex(new THREE.BufferAttribute(idx, 1));
+  trailMesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({
+    vertexColors: true, transparent: true, depthWrite: false,
+    polygonOffset: true, polygonOffsetFactor: -3, side: THREE.DoubleSide
+  }));
+  trailMesh.frustumCulled = false;
+  trailMesh.renderOrder = 3;
+  trailMesh.visible = G.trailsOn;
+  scene.add(trailMesh);
+  window.__oahuTrails = { max: TRAIL_MAX, get active() { return trailActive; },
+    get cursor() { return trailCursor; } };
+}
+/* write one cross-section row (7 verts) into segment slot at row 0/1 */
+function trailRow(seg, row, st, style) {
+  var pos = trailMesh.geometry.attributes.position.array;
+  var col = trailMesh.geometry.attributes.color.array;
+  var rx = st.rz, rz = -st.rx; /* right vector from travel dir */
+  for (var a = 0; a < TRAIL_ACROSS; a++) {
+    var off = TRAIL_OFF[a];
+    var x = st.x + rx * off, z = st.z + rz * off;
+    var gy = groundAt(x, z, _trailGround).y;
+    var vi = (seg * TRAIL_ACROSS * 2 + row * TRAIL_ACROSS + a);
+    pos[vi * 3] = x; pos[vi * 3 + 1] = gy + TRAIL_LIFT[a]; pos[vi * 3 + 2] = z;
+    var c = (a === 1 || a === 5) ? style.berm : style.rut;
+    col[vi * 4] = c[0]; col[vi * 4 + 1] = c[1]; col[vi * 4 + 2] = c[2];
+    col[vi * 4 + 3] = TRAIL_ALPHA[a];
+  }
+}
+function updateTrails(dt, surface, fx, fz) {
+  if (!G.trailsOn) { trailLast = null; return; }
+  var style = TRAIL_STYLE[surface];
+  /* fade pass at 4Hz over the pooled segments */
+  trailFadeTimer -= dt;
+  if (trailMesh && trailFadeTimer <= 0) {
+    trailFadeTimer = 0.25;
+    var col = trailMesh.geometry.attributes.color.array;
+    var dirty = false; trailActive = 0;
+    for (var seg = 0; seg < TRAIL_MAX; seg++) {
+      if (!trailBirth[seg]) continue;
+      var age = G.elapsed - trailBirth[seg];
+      var f0 = trailLife[seg * 2], f1 = trailLife[seg * 2 + 1];
+      if (age >= f1) { trailBirth[seg] = 0; }
+      var fade = age <= f0 ? 1 : Math.max(0, 1 - (age - f0) / (f1 - f0));
+      if (fade > 0) trailActive++;
+      for (var v = 0; v < TRAIL_ACROSS * 2; v++) {
+        col[(seg * TRAIL_ACROSS * 2 + v) * 4 + 3] =
+          TRAIL_ALPHA[v % TRAIL_ACROSS] * fade;
+      }
+      dirty = true;
+    }
+    if (dirty) trailMesh.geometry.attributes.color.needsUpdate = true;
+  }
+  if (!style || Math.abs(player.speed) < 2.5) { trailLast = null; return; }
+  /* rear-wheel contact point */
+  var wx = player.pos.x - fx * 1.15, wz = player.pos.z - fz * 1.15;
+  if (trailLast) {
+    var dx = wx - trailLast.x, dz = wz - trailLast.z;
+    var d2 = dx * dx + dz * dz;
+    if (d2 < 1.4 * 1.4) return;            /* station spacing */
+    if (d2 > 6 * 6) trailLast = null;      /* gap: start a fresh rut */
+  }
+  var st = { x: wx, z: wz, rx: fx, rz: fz };
+  if (trailLast) {
+    ensureTrailMesh();
+    var seg2 = trailCursor;
+    trailCursor = (trailCursor + 1) % TRAIL_MAX;
+    trailRow(seg2, 0, trailLast, style);
+    trailRow(seg2, 1, st, style);
+    trailBirth[seg2] = G.elapsed || 0.001;
+    trailLife[seg2 * 2] = style.fade0; trailLife[seg2 * 2 + 1] = style.fade1;
+    trailMesh.geometry.attributes.position.needsUpdate = true;
+    trailMesh.geometry.attributes.color.needsUpdate = true;
+  }
+  trailLast = st;
+}
+function setTrails(on) {
+  G.trailsOn = on;
+  syncToggle("btnTrails", on, "Tire trails: On", "Tire trails: Off");
+  trailLast = null;
+  if (trailMesh) trailMesh.visible = on;
+  toast(on ? "Tire trails on" : "Tire trails off",
+    on ? "Ruts and berms in sand, dirt and mud, fading behind you" : "Clean ground, no ruts");
+}
+
 /* ---------- player physics ---------- */
 var exhaustTimer = 0, dustTimer = 0, oceanToastAt = -99;
 var _exhaustTip = new THREE.Vector3();
@@ -3783,16 +3914,19 @@ function stepPlayer(dt) {
   var ground = groundAt(player.pos.x, player.pos.z, _groundA);
   var dCoast = coastDist(player.pos.x, player.pos.z);
   var surface = "road";
-  if (!ground.onRoad) {
+  if (ground.onRoad && ground.dirtRoad) {
+    surface = G.rainAmt > 0.3 ? "mud" : "dirt"; /* rain turns dirt roads to mud */
+  } else if (!ground.onRoad) {
     if (ground.terrY < 0.35) surface = "water";
     else if (ground.terrY < 4.6 && dCoast < 150) surface = "sand";
+    else if (G.rainAmt > 0.5 && ground.terrY < 14) surface = "mud";
     else surface = "grass";
   }
   player.surface = surface;
   player.onRoad = ground.onRoad;
   /* Top speed roughly doubles so the 6x island crosses in minutes; the
      speedometer reads a believable moped pace (see updateHud). */
-  var maxSpeed = surface === "road" ? 68 : surface === "grass" ? 34 : surface === "sand" ? 20 : 10;
+  var maxSpeed = surface === "road" ? 68 : surface === "dirt" ? 46 : surface === "grass" ? 34 : surface === "sand" ? 20 : surface === "mud" ? 16 : 10;
 
   var fx = Math.sin(player.heading), fz = Math.cos(player.heading);
   var ahead = groundAt(player.pos.x + fx * 4.5, player.pos.z + fz * 4.5, _groundB);
@@ -3811,6 +3945,11 @@ function stepPlayer(dt) {
   }
   if (!throttle && !input.brake) accel -= Math.sign(player.speed) * Math.min(Math.abs(player.speed), 4);
   accel -= player.speed * 0.09;
+  /* deformable-ground drag: sand ploughs, mud sucks, dirt just rolls heavy */
+  if (surface === "sand") accel -= player.speed * 0.30;
+  else if (surface === "mud") accel -= player.speed * 0.58;
+  else if (surface === "dirt") accel -= player.speed * 0.07;
+  else if (surface === "grass") accel -= player.speed * 0.13;
   if (player.speed > maxSpeed) accel -= (player.speed - maxSpeed) * 2.1;
   if (surface !== "water") accel -= slope * 22 * clamp(Math.abs(player.speed) / 14, 0.25, 1);
   if (ground.terrY < -7 && !ground.onRoad) {
@@ -3824,7 +3963,7 @@ function stepPlayer(dt) {
   if (!throttle && !input.brake && Math.abs(player.speed) < 0.22) player.speed = 0;
   player.accelVis = lerp(player.accelVis, accel, dt * 5);
 
-  var steerRate = steer * 1.95 / (1 + Math.abs(player.speed) * 0.021) *
+  var steerRate = steer * 1.95 * (surface === "mud" ? 0.72 : surface === "sand" ? 0.84 : 1) / (1 + Math.abs(player.speed) * 0.021) *
     clamp(Math.abs(player.speed) / 9, 0, 1) * (player.speed < 0 ? -1 : 1);
   player.heading += steerRate * dt;
   player.steerVis = lerp(player.steerVis, steer, dt * 7);
@@ -3912,19 +4051,29 @@ function stepPlayer(dt) {
       rand(0.55, 1.0), rand(0.8, 1.4), 0xd8dee2, 0.34, 3.4, -0.6);
   }
   dustTimer -= dt;
-  if (dustTimer <= 0 && Math.abs(player.speed) > 10 && surface !== "road") {
-    dustTimer = 0.05;
+  if (dustTimer <= 0 && Math.abs(player.speed) > (surface === "mud" ? 5 : 10) && surface !== "road") {
+    dustTimer = surface === "mud" ? 0.035 : 0.05;
     var rearX = player.pos.x - fx * 1.2, rearZ = player.pos.z - fz * 1.2;
     if (surface === "water") {
       spawnParticle(rearX + rand(-0.7, 0.7), 0.35, rearZ + rand(-0.7, 0.7),
         -fx * 2.5 + rand(-1.6, 1.6), rand(2.6, 5.2), -fz * 2.5 + rand(-1.6, 1.6),
         rand(0.4, 0.8), rand(1.0, 1.7), 0xbfe9f5, 0.8, 1.6, 11);
+    } else if (surface === "mud") {
+      /* wet spray: dark clods flung up and back, fall fast */
+      for (var mi = 0; mi < 2; mi++)
+        spawnParticle(rearX + rand(-0.5, 0.5), player.pos.y + 0.35, rearZ + rand(-0.5, 0.5),
+          -fx * rand(2, 5) + rand(-1.4, 1.4), rand(2.4, 5), -fz * rand(2, 5) + rand(-1.4, 1.4),
+          rand(0.35, 0.7), rand(0.7, 1.3), 0x4a3826, 0.85, 0.6, 14);
     } else {
       spawnParticle(rearX + rand(-0.6, 0.6), player.pos.y + 0.4, rearZ + rand(-0.6, 0.6),
         -fx * 2 + rand(-1, 1), rand(0.8, 2.1), -fz * 2 + rand(-1, 1),
-        rand(0.6, 1.2), rand(1.2, 2), surface === "sand" ? 0xe8d5a8 : 0xa8906a, 0.42, 3.2, 1.2);
+        rand(0.6, 1.2), rand(1.2, 2),
+        surface === "sand" ? 0xe8d5a8 : surface === "dirt" ? 0xb59a72 : 0xa8906a,
+        surface === "dirt" ? 0.5 : 0.42, 3.2, 1.2);
     }
   }
+
+  updateTrails(dt, surface, fx, fz);
 
   /* landmark collection */
   for (var li = 0; li < LANDMARKS.length; li++) {
