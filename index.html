@@ -2642,7 +2642,7 @@ function startRoachRace() {
   roachRace.timer = setInterval(function () {
     var winner = -1;
     roachRace.pos = roachRace.pos.map(function (p, i) {
-      var np = p + 2.5 + Math.random() * 6.5 + (Math.random() < 0.1 ? 7 : 0);
+      var np = p + 0.8 + Math.random() * 2.4 + (Math.random() < 0.08 ? 4 : 0);
       if (np >= 100 && winner < 0) winner = i;
       return Math.min(100, np);
     });
