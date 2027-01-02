@@ -239,6 +239,12 @@
   @media (prefers-reduced-motion: reduce) {
     #toast { transition:none; }
   }
+  #roachTrack { margin:10px 0; }
+  .roachLane { position:relative; height:34px; border-bottom:1px dashed rgba(255,255,255,.35); cursor:pointer; }
+  .roachLane.picked { background:rgba(255,209,102,.18); }
+  .roachName { position:absolute; left:0; top:8px; width:88px; font-size:12px; font-weight:700; }
+  .roach { position:absolute; top:4px; font-size:22px; transition:left .1s linear; }
+  .roachFinish { position:absolute; right:0; top:6px; }
 </style>
 </head>
 <body>
@@ -274,6 +280,7 @@
   <button class="toolBtn" id="btnCards" type="button">Postcards</button>
   <button class="toolBtn" id="btnPhoto" type="button">Photo</button>
   <button class="toolBtn" id="btnSound" type="button" aria-pressed="true">Sound on</button>
+  <button class="toolBtn" id="btnVehicle" type="button">🛵 Moped</button>
 </div>
 
 <div id="toast" class="plate" role="status" aria-live="polite"></div>
@@ -297,7 +304,7 @@
   <h1>Oʻahu <span class="accent">Moped Ride</span></h1>
   <p>A chill free-roam ride around a stylized, hand-shaped Oʻahu — now stretched about 6× bigger, so Diamond Head to the North Shore is a real journey of several minutes, not a quick loop. No timer, no fail state. Collect landmark postcards as you explore, then warp back to any place you have collected.</p>
   <p class="controls">Touch: steer + gas/brake buttons, or tap <b>Cruise</b> and just steer.<br>
-  Keys: WASD / arrows · Space brake · C cruise · L look back · H horn · R back to road.<br>
+  Keys: WASD / arrows · Space brake · C cruise · L look back · H horn · R back to road · <b>V / 1–5 vehicles</b> (truck, boat, surfboard, paraglider) · K cockroach racing.<br>
   Drag on the scene to look around. Open-world scale: one city, small towns, long empty stretches and a mostly-dirt road network — stylized, not real streets.</p>
   <button id="btnStart" type="button" disabled>Shaping the bigger island…</button>
 </div>
@@ -325,6 +332,17 @@
     <button class="chipBtn" id="btnDelivery" type="button">Start a delivery run</button>
     <button class="chipBtn" id="btnResetRoad" type="button">Back to road</button>
   </div>
+
+  <h3>Vehicles — scope creep (V / 1–5)</h3>
+  <div class="btnRow">
+    <button class="chipBtn on" data-vehicle="moped" type="button">🛵 Moped</button>
+    <button class="chipBtn" data-vehicle="truck" type="button">🛻 Truck</button>
+    <button class="chipBtn" data-vehicle="boat" type="button">⛵ Boat</button>
+    <button class="chipBtn" data-vehicle="surf" type="button">🏄 Surfboard</button>
+    <button class="chipBtn" data-vehicle="para" type="button">🪂 Paraglider</button>
+    <button class="chipBtn" id="btnRoach" type="button">🪳 Cockroach racing (K)</button>
+  </div>
+  <p class="finePrint">Truck + moped: land. Boat: water. Surfboard: shore + waves. Paraglider: gas climbs, brake descends. Auntie's slippers stay inside. 🩴</p>
 
   <h3>Quality</h3>
   <div class="btnRow">
@@ -356,6 +374,14 @@
   <p id="cardsSummary" style="margin-top:0"></p>
   <div id="cardsGrid"></div>
   <p class="finePrint">Tap an uncollected postcard for a guide beam and ride to its gold ring. Tap a collected postcard to warp straight there.</p>
+</div>
+
+<div id="roachPanel" class="panel plate" role="dialog" aria-label="Cockroach racing">
+  <div class="closeRow"><h2>🪳 Cockroach Racing</h2><button class="closeBtn" data-close="roachPanel" type="button" aria-label="Close cockroach racing">✕</button></div>
+  <p>Tap a lane to pick your roach, then race. Winner gets bragging rights + one musubi. Auntie holds the cash.</p>
+  <div id="roachTrack"></div>
+  <p id="roachStatus">Pick your champion, brah.</p>
+  <div class="btnRow"><button class="chipBtn on" id="btnRoachStart" type="button">Race!</button></div>
 </div>
 
 <div id="photoBar" class="plate">
@@ -2397,6 +2423,251 @@ function buildMoped() {
   scene.add(moped);
 }
 
+
+/* ---------- scope-creep vehicles: truck / boat / surfboard / paraglider ----------
+   Day-6 joke made real: same island, five ways to cross it. Moped group is
+   the shared chassis transform; each vehicle is a child group toggled visible.
+   Zones: truck+moped land, boat water, surfboard water/shore, paraglider air. */
+var VEHICLES = {
+  moped:  { label:"🛵 Moped",     max:{road:68,dirt:46,grass:34,sand:20,mud:16,water:10}, accel:1,    steer:1,    radius:0.95 },
+  truck:  { label:"🛻 Truck",     max:{road:78,dirt:52,grass:38,sand:24,mud:22,water:6},  accel:0.82, steer:0.72, radius:1.7 },
+  boat:   { label:"⛵ Boat",      max:{road:4,dirt:4,grass:4,sand:5,mud:4,water:58},      accel:0.75, steer:0.62, radius:1.5 },
+  surf:   { label:"🏄 Surfboard", max:{road:7,dirt:7,grass:8,sand:14,mud:6,water:46},     accel:0.9,  steer:1.35, radius:0.8 },
+  para:   { label:"🪂 Paraglider",max:{air:62,road:62,dirt:62,grass:62,sand:62,mud:62,water:62}, accel:0.55, steer:1.15, radius:0.8 }
+};
+var vehicleKind = "moped", vehicleGroups = {}, vehicleAlt = 0, auntieToastAt = -99, auntiePos = null;
+function vehCfg() { return VEHICLES[vehicleKind]; }
+function vehMaxSpeed(surface) { var m = vehCfg().max; return m[surface] != null ? m[surface] : 30; }
+function vehMat(c, r) { return new THREE.MeshStandardMaterial({ color:c, roughness:r == null ? 0.65 : r }); }
+function vehPart(parent, geo, mat, x, y, z, rx, ry, rz) {
+  var m = new THREE.Mesh(geo, mat); m.position.set(x, y, z);
+  m.rotation.set(rx || 0, ry || 0, rz || 0); m.castShadow = true; parent.add(m); return m;
+}
+function vehRider(parent, y, z, standing) {
+  var skin = vehMat(0xc98a5e), shirt = vehMat(0x0e7c86, 0.85), shorts = vehMat(0x274156, 0.85);
+  var torso = vehPart(parent, new THREE.CapsuleGeometry(0.34, 0.66, 5, 10), shirt, 0, y + 0.72, z, standing ? 0.08 : 0.22);
+  vehPart(parent, new THREE.SphereGeometry(0.32, 14, 10), skin, 0, y + 1.48, z + 0.08);
+  vehPart(parent, new THREE.SphereGeometry(0.38, 14, 8, 0, Math.PI * 2, 0, Math.PI * 0.55), vehMat(0xf7ead2, 0.4), 0, y + 1.54, z + 0.06);
+  [1, -1].forEach(function (s) {
+    parent.add(limb(new THREE.Vector3(s * 0.38, y + 1.05, z), new THREE.Vector3(s * (standing ? 0.85 : 0.55), y + 0.55, z + 0.25), 0.12, shirt));
+    parent.add(limb(new THREE.Vector3(s * 0.24, y + 0.28, z), new THREE.Vector3(s * 0.3, y - (standing ? 0.62 : 0.05), z + (standing ? 0.12 : 0.55)), 0.14, shorts));
+  });
+  return torso;
+}
+function buildVehicles() {
+  /* truck: lifted local pickup, surfboards in the bed (scope creep, obviously) */
+  var truck = new THREE.Group(), paint = vehMat(0x2a9d8f, 0.35), dark = vehMat(0x232323, 0.95), glass = vehMat(0x22384a, 0.2);
+  vehPart(truck, rbox(2.3, 0.95, 5.6, 0.14), paint, 0, 1.15, 0);
+  vehPart(truck, rbox(2.05, 1.05, 1.9, 0.14), paint, 0, 2.05, 0.85);
+  vehPart(truck, rbox(1.85, 0.72, 0.12, 0.05), glass, 0, 2.12, 1.82, -0.12);
+  vehPart(truck, rbox(2.0, 0.5, 2.2, 0.06), vehMat(0x1d3557), 0, 1.55, -1.65);
+  [-0.45, 0.1, 0.62].forEach(function (x, i) {
+    vehPart(truck, rbox(0.42, 0.09, 3.1, 0.04), vehMat([0xffd166, 0xef476f, 0x4dd8e6][i], 0.5), x, 1.95 + i * 0.1, -1.55, -0.16);
+  });
+  [[-1.08, 1.85], [1.08, 1.85], [-1.08, -1.85], [1.08, -1.85]].forEach(function (w) {
+    vehPart(truck, new THREE.CylinderGeometry(0.62, 0.62, 0.42, 14), dark, w[0], 0.62, w[1], 0, 0, Math.PI / 2);
+    vehPart(truck, new THREE.CylinderGeometry(0.3, 0.3, 0.44, 10), vehMat(0xc8d2d8, 0.3), w[0], 0.62, w[1], 0, 0, Math.PI / 2);
+  });
+  vehRider(truck, 1.55, 0.75, false);
+  /* boat: little sailboat with outboard, because why choose */
+  var boat = new THREE.Group();
+  vehPart(boat, rbox(2.0, 0.85, 5.4, 0.3), vehMat(0xf7ead2, 0.5), 0, 0.55, 0);
+  vehPart(boat, new THREE.ConeGeometry(1.0, 1.9, 4), vehMat(0xe4572e, 0.5), 0, 0.62, 3.45, Math.PI / 2, Math.PI / 4);
+  vehPart(boat, rbox(1.7, 0.22, 4.6, 0.06), vehMat(0x118ab2, 0.6), 0, 1.02, -0.1);
+  vehPart(boat, new THREE.CylinderGeometry(0.07, 0.09, 5.2, 8), vehMat(0x8a5a33, 0.8), 0, 3.4, 0.5);
+  var sailGeo = new THREE.BufferGeometry();
+  sailGeo.setAttribute("position", new THREE.Float32BufferAttribute([0, 5.7, 0.5, 0, 1.35, 0.5, 0, 1.35, -2.3], 3));
+  sailGeo.computeVertexNormals();
+  vehPart(boat, sailGeo, new THREE.MeshStandardMaterial({ color:0xffffff, side:THREE.DoubleSide, roughness:0.85 }), 0, 0, 0);
+  vehPart(boat, rbox(0.55, 0.85, 0.4, 0.08), dark, 0, 0.95, -2.85);
+  vehRider(boat, 1.05, -1.15, false);
+  /* surfboard */
+  var surf = new THREE.Group();
+  var board = vehPart(surf, new THREE.SphereGeometry(1, 18, 10), vehMat(0xffd166, 0.4), 0, 0.18, 0);
+  board.scale.set(0.62, 0.13, 2.35);
+  var stripe = vehPart(surf, new THREE.SphereGeometry(1, 14, 8), vehMat(0xef476f, 0.45), 0, 0.24, 0);
+  stripe.scale.set(0.24, 0.1, 2.2);
+  vehRider(surf, 0.95, -0.15, true);
+  /* paraglider */
+  var para = new THREE.Group();
+  var wing = vehPart(para, new THREE.TorusGeometry(3.6, 0.42, 8, 24, Math.PI), vehMat(0xef476f, 0.55), 0, 4.6, 0, 0, 0, 0);
+  wing.scale.set(1.25, 0.42, 0.75); wing.rotation.x = Math.PI / 2;
+  var wing2 = vehPart(para, new THREE.TorusGeometry(3.6, 0.3, 8, 24, Math.PI), vehMat(0xffd166, 0.55), 0, 4.72, 0.25);
+  wing2.scale.set(1.25, 0.42, 0.75); wing2.rotation.x = Math.PI / 2;
+  [-3.4, -1.7, 0, 1.7, 3.4].forEach(function (x) {
+    para.add(limb(new THREE.Vector3(x, 4.35 - Math.abs(x) * 0.14, 0), new THREE.Vector3(x * 0.12, 1.15, 0), 0.018, vehMat(0x333333)));
+  });
+  vehPart(para, rbox(0.85, 0.5, 1.15, 0.16), vehMat(0x274156, 0.8), 0, 0.85, -0.1);
+  vehRider(para, 0.95, 0, false);
+  vehicleGroups = { truck:truck, boat:boat, surf:surf, para:para };
+  Object.keys(vehicleGroups).forEach(function (k) { vehicleGroups[k].visible = false; moped.add(vehicleGroups[k]); });
+  buildAuntieAndRoachSign();
+}
+function buildAuntieAndRoachSign() {
+  var p = LL(-157.8245, 21.2795), y = Math.max(heightAt(p.x, p.z), 1);
+  auntiePos = { x:p.x, z:p.z };
+  function signMesh(lines, bg, fg, w) {
+    var tex = canvasTexture(512, 256, function (g) {
+      g.fillStyle = bg; g.fillRect(0, 0, 512, 256);
+      g.strokeStyle = fg; g.lineWidth = 10; g.strokeRect(12, 12, 488, 232);
+      g.fillStyle = fg; g.textAlign = "center";
+      lines.forEach(function (ln, i) {
+        g.font = "900 " + (ln.length > 18 ? 40 : 54) + "px Georgia, serif";
+        g.fillText(ln, 256, 78 + i * 62);
+      });
+    });
+    return new THREE.Mesh(new THREE.PlaneGeometry(w, w / 2),
+      new THREE.MeshStandardMaterial({ map:tex, roughness:0.8, side:THREE.DoubleSide }));
+  }
+  var sign = signMesh(["AUNTIE'S SLIPPERS", "NO STEAL, BRAH", "🩴 inside only"], "#fff3cf", "#8a3324", 10);
+  sign.position.set(p.x, y + 4.4, p.z); sign.rotation.y = -1.9; scene.add(sign);
+  vehPart(scene, new THREE.CylinderGeometry(0.14, 0.18, 4.6, 7), vehMat(0x8a5a33, 0.9), p.x, y + 2.1, p.z);
+  var sign2 = signMesh(["COCKROACH RACING", "Fridays · bring cash", "press K"], "#1c2430", "#ffd166", 9);
+  sign2.position.set(p.x + 11, y + 3.9, p.z + 4); sign2.rotation.y = -1.9; scene.add(sign2);
+  vehPart(scene, new THREE.CylinderGeometry(0.14, 0.18, 4.2, 7), vehMat(0x8a5a33, 0.9), p.x + 11, y + 1.9, p.z + 4);
+  /* Auntie herself: muumuu, bun, slipper in hand, zero tolerance */
+  var auntie = new THREE.Group();
+  vehPart(auntie, new THREE.ConeGeometry(0.95, 2.1, 12), vehMat(0x9b5de5, 0.85), 0, 1.05, 0);
+  vehPart(auntie, new THREE.SphereGeometry(0.42, 14, 10), vehMat(0xb97a4e), 0, 2.5, 0);
+  vehPart(auntie, new THREE.SphereGeometry(0.3, 10, 8), vehMat(0x3a3a3a, 0.9), 0, 2.92, -0.12);
+  auntie.add(limb(new THREE.Vector3(0.55, 1.95, 0), new THREE.Vector3(1.25, 2.55, 0.35), 0.15, vehMat(0xb97a4e)));
+  auntie.add(limb(new THREE.Vector3(-0.55, 1.95, 0), new THREE.Vector3(-0.95, 1.25, 0.2), 0.15, vehMat(0xb97a4e)));
+  vehPart(auntie, rbox(0.34, 0.1, 0.95, 0.04), vehMat(0xef476f, 0.6), 1.38, 2.72, 0.45, -0.5, 0.4);
+  auntie.position.set(p.x + 4.5, y, p.z + 2.5); auntie.rotation.y = 0.9; scene.add(auntie);
+  /* signs are thin poles: no collider, never block the start road */
+}
+function nearestWaterPoint(surfMode) {
+  var best = null, bestD = 1e18;
+  for (var r = 0; r <= 2600; r += 60) {
+    var steps = r === 0 ? 1 : 36;
+    for (var i = 0; i < steps; i++) {
+      var a = i / steps * Math.PI * 2;
+      var x = player.pos.x + Math.sin(a) * r, z = player.pos.z + Math.cos(a) * r;
+      var h = heightAt(x, z), dc = coastDist(x, z);
+      var ok = surfMode ? (h > -4.5 && h < 0.4 && dc < 40) : (h < -2.5);
+      if (!ok) continue;
+      var d = r;
+      if (d < bestD) { bestD = d; best = { x:x, z:z }; }
+    }
+    if (best && r > bestD + 120) break;
+  }
+  return best;
+}
+function setVehicle(kind, quiet) {
+  if (!VEHICLES[kind]) return false;
+  vehicleKind = kind;
+  if (mopedInner) mopedInner.visible = kind === "moped";
+  Object.keys(vehicleGroups).forEach(function (k) { vehicleGroups[k].visible = k === kind; });
+  document.querySelectorAll("[data-vehicle]").forEach(function (b) {
+    b.classList.toggle("on", b.getAttribute("data-vehicle") === kind);
+  });
+  var vb = document.getElementById("btnVehicle");
+  if (vb) vb.textContent = vehCfg().label;
+  if (kind === "boat" || kind === "surf") {
+    var ground = groundAt(player.pos.x, player.pos.z, {});
+    if (ground.terrY >= 0.35) {
+      var w = nearestWaterPoint(kind === "surf");
+      if (w) { player.pos.x = w.x; player.pos.z = w.z; player.pos.y = 0.2; trailLast = null; }
+    }
+    vehicleAlt = 0;
+  } else if (kind === "para") {
+    vehicleAlt = Math.max(vehicleAlt, 42);
+    player.speed = Math.max(player.speed, 30);
+  } else {
+    vehicleAlt = 0;
+    var g2 = groundAt(player.pos.x, player.pos.z, {});
+    if (g2.terrY < 0.35 && !g2.onRoad) resetToRoad();
+  }
+  if (!quiet) toast(vehCfg().label + " — scope creep level up",
+    kind === "boat" ? "Water only, captain. Gas to sail, brake to slow." :
+    kind === "surf" ? "Paddle with Gas, carve with steer. Waves near shore boost you." :
+    kind === "para" ? "Gas climbs, brake descends. Land gentle or keep flying." :
+    kind === "truck" ? "Lifted, loaded, surfboards in the bed. Wider turns." :
+    "Back to the classic. Auntie approves.");
+  return true;
+}
+function cycleVehicle() {
+  var order = ["moped", "truck", "boat", "surf", "para"];
+  setVehicle(order[(order.indexOf(vehicleKind) + 1) % order.length]);
+}
+function updateVehiclePose(dt, surface) {
+  var g = vehicleGroups[vehicleKind];
+  if (g) {
+    g.rotation.z = -player.lean * (vehicleKind === "para" ? 1.5 : vehicleKind === "surf" ? 1.25 : 0.35);
+    g.rotation.x = vehicleKind === "boat" ? Math.sin(G.elapsed * 1.6) * 0.035 :
+      vehicleKind === "surf" ? Math.sin(G.elapsed * 2.6) * 0.06 :
+      vehicleKind === "para" ? clamp(-player.accelVis * 0.004, -0.18, 0.18) : 0;
+    g.position.y = vehicleKind === "boat" || vehicleKind === "surf" ? Math.sin(G.elapsed * 2.1) * 0.09 : 0;
+  }
+  if (auntiePos && G.started && G.elapsed - auntieToastAt > 25) {
+    var d = Math.hypot(player.pos.x - auntiePos.x, player.pos.z - auntiePos.z);
+    if (d < 42) {
+      auntieToastAt = G.elapsed;
+      toast("Auntie: “Eh! Slippers stay INSIDE, brah!”", "She is holding one. You have been warned. 🩴");
+    }
+  }
+}
+/* cockroach racing easter egg */
+var roachRace = { running:false, picked:0, pos:[], timer:null };
+var ROACH_NAMES = ["Da General", "Slippah", "Brah", "Night Marcher", "Poi Boy", "Auntie's Revenge"];
+function openRoachRace() {
+  closePanels();
+  document.getElementById("roachPanel").classList.add("open");
+  renderRoaches();
+}
+function renderRoaches() {
+  var track = document.getElementById("roachTrack");
+  track.innerHTML = "";
+  ROACH_NAMES.forEach(function (name, i) {
+    var lane = document.createElement("div"); lane.className = "roachLane";
+    var pct = roachRace.pos[i] || 0;
+    lane.innerHTML = "<span class='roachName'>" + name + "</span>" +
+      "<span class='roach' style='left:calc(92px + (100% - 130px) * " + (pct / 100) + ")'>🪳</span>" +
+      "<span class='roachFinish'>🏁</span>";
+    lane.title = "Pick " + name;
+    lane.addEventListener("click", function () {
+      roachRace.picked = i;
+      document.getElementById("roachStatus").textContent = "You picked " + name + ". Auntie is watching your money.";
+      renderRoaches();
+    });
+    if (i === roachRace.picked) lane.classList.add("picked");
+    track.appendChild(lane);
+  });
+}
+function startRoachRace() {
+  if (roachRace.running) return;
+  roachRace.running = true;
+  roachRace.pos = ROACH_NAMES.map(function () { return 0; });
+  document.getElementById("roachStatus").textContent = "They're off! Da General looks hungry…";
+  roachRace.timer = setInterval(function () {
+    var winner = -1;
+    roachRace.pos = roachRace.pos.map(function (p, i) {
+      var np = p + 2.5 + Math.random() * 6.5 + (Math.random() < 0.1 ? 7 : 0);
+      if (np >= 100 && winner < 0) winner = i;
+      return Math.min(100, np);
+    });
+    renderRoaches();
+    if (winner >= 0) {
+      clearInterval(roachRace.timer); roachRace.running = false;
+      var won = winner === roachRace.picked;
+      document.getElementById("roachStatus").textContent =
+        ROACH_NAMES[winner] + " wins!" + (won ? " You win bragging rights + one musubi. 🍙" : " Auntie collects. Slippers stay inside.");
+      toast("🪳 " + ROACH_NAMES[winner] + " wins the cockroach race",
+        won ? "Bragging rights + one musubi" : "Auntie collects. No steal, brah.");
+      if (typeof chimeSound === "function") chimeSound();
+    }
+  }, 90);
+}
+window.__oahuVehicles = {
+  set: setVehicle, cycle: cycleVehicle,
+  get kind() { return vehicleKind; },
+  get alt() { return vehicleAlt; },
+  state: function () { return { kind:vehicleKind, alt:vehicleAlt, x:player.pos.x, y:player.pos.y, z:player.pos.z,
+    speed:player.speed, surface:player.surface, visible:Object.keys(vehicleGroups).filter(function(k){return vehicleGroups[k].visible;}) }; },
+  race: startRoachRace, openRace: openRoachRace
+};
+
+
 /* ---------- traffic ---------- */
 var carHeadMat = new THREE.MeshStandardMaterial({ color:0xfff3cf, emissive:new THREE.Color(0xffe9a8), emissiveIntensity:0.12, roughness:0.3 });
 var carTailMat = new THREE.MeshStandardMaterial({ color:0x8f1d1d, emissive:new THREE.Color(0xff2a1e), emissiveIntensity:0.3, roughness:0.4 });
@@ -3328,6 +3599,13 @@ window.addEventListener("keydown", function (e) {
   if (k === "r") resetToRoad();
   if (k === "m") setSound(!G.soundOn);
   if (k === "p") { if (G.photo) exitPhoto(); else enterPhoto(); }
+  if (k === "v") cycleVehicle();
+  if (k === "1") setVehicle("moped");
+  if (k === "2") setVehicle("truck");
+  if (k === "3") setVehicle("boat");
+  if (k === "4") setVehicle("surf");
+  if (k === "5") setVehicle("para");
+  if (k === "k") openRoachRace();
   if (k === "escape") { closePanels(); if (G.photo) exitPhoto(); }
 });
 window.addEventListener("keyup", function (e) {
@@ -3395,6 +3673,7 @@ document.addEventListener("contextmenu", function (e) {
 function closePanels() {
   document.getElementById("menuPanel").classList.remove("open");
   document.getElementById("cardsPanel").classList.remove("open");
+  document.getElementById("roachPanel").classList.remove("open");
 }
 document.getElementById("btnMenu").addEventListener("click", function () {
   var p = document.getElementById("menuPanel");
@@ -3449,6 +3728,12 @@ document.getElementById("btnResetRoad").addEventListener("click", function () {
   closePanels();
   resetToRoad();
 });
+document.getElementById("btnVehicle").addEventListener("click", function () { initAudio(); cycleVehicle(); });
+document.querySelectorAll("[data-vehicle]").forEach(function (b) {
+  b.addEventListener("click", function () { setVehicle(b.getAttribute("data-vehicle")); });
+});
+document.getElementById("btnRoach").addEventListener("click", openRoachRace);
+document.getElementById("btnRoachStart").addEventListener("click", startRoachRace);
 var QUALITY_FRACTIONS = {
   terrain: 1, palms: 0.55, trees: 0.55, canopy: 0.45, grass: 0.35, rocks: 0.6, leafcards: 0.3
 };
@@ -3739,6 +4024,11 @@ function placePlayerStart() {
   placePlayerAt(best, heading);
 }
 function resetToRoad() {
+  if (vehicleKind === "boat" || vehicleKind === "surf") {
+    var w = nearestWaterPoint(vehicleKind === "surf");
+    if (w) { player.pos.x = w.x; player.pos.z = w.z; player.pos.y = 0.2; player.speed = 0; toast("Back in the water", "Captain rules"); return; }
+  }
+  if (vehicleKind === "para") { vehicleAlt = Math.max(vehicleAlt, 42); player.speed = Math.max(player.speed, 30); toast("Back in the air", "Trade winds got you"); return; }
   if (!roads.length) return;
   var best = nearestRoadSampleAnywhere(player.pos.x, player.pos.z);
   if (!best) return;
@@ -3924,11 +4214,12 @@ function stepPlayer(dt) {
     else if (G.rainAmt > 0.5 && ground.terrY < 14) surface = "mud";
     else surface = "grass";
   }
+  if (vehicleKind === "para") surface = "air";
   player.surface = surface;
   player.onRoad = ground.onRoad;
   /* Top speed roughly doubles so the 6x island crosses in minutes; the
      speedometer reads a believable moped pace (see updateHud). */
-  var maxSpeed = surface === "road" ? 68 : surface === "dirt" ? 46 : surface === "grass" ? 34 : surface === "sand" ? 20 : surface === "mud" ? 16 : 10;
+  var maxSpeed = vehMaxSpeed(surface);
 
   var fx = Math.sin(player.heading), fz = Math.cos(player.heading);
   var ahead = groundAt(player.pos.x + fx * 4.5, player.pos.z + fz * 4.5, _groundB);
@@ -3939,7 +4230,7 @@ function stepPlayer(dt) {
   G.throttleNow = throttle;
   var accel = 0;
   if (throttle && player.speed < maxSpeed) {
-    accel += 26 * (1 - Math.max(player.speed, 0) / (maxSpeed * 1.3));
+    accel += 26 * vehCfg().accel * (1 - Math.max(player.speed, 0) / (maxSpeed * 1.3));
   }
   if (input.brake) {
     if (player.speed > 0.4) accel -= 48;
@@ -3954,7 +4245,13 @@ function stepPlayer(dt) {
   else if (surface === "grass") accel -= player.speed * 0.13;
   if (player.speed > maxSpeed) accel -= (player.speed - maxSpeed) * 2.1;
   if (surface !== "water") accel -= slope * 22 * clamp(Math.abs(player.speed) / 14, 0.25, 1);
-  if (ground.terrY < -7 && !ground.onRoad) {
+  if (vehicleKind === "surf" && surface === "water" && dCoast > -260) accel += 9; /* shore-break boost */
+  if (vehicleKind === "para") {
+    vehicleAlt += ((throttle ? 13 : 0) - (input.brake ? 16 : 3.2)) * dt;
+    vehicleAlt = clamp(vehicleAlt, 0, 190);
+    if (player.speed < 24) player.speed = Math.min(24, player.speed + 18 * dt); /* wing keeps flying */
+  }
+  if ((vehicleKind === "moped" || vehicleKind === "truck") && ground.terrY < -7 && !ground.onRoad) {
     accel -= player.speed * 1.6;
     if (G.elapsed - oceanToastAt > 9) {
       oceanToastAt = G.elapsed;
@@ -3965,8 +4262,8 @@ function stepPlayer(dt) {
   if (!throttle && !input.brake && Math.abs(player.speed) < 0.22) player.speed = 0;
   player.accelVis = lerp(player.accelVis, accel, dt * 5);
 
-  var steerRate = steer * 1.95 * (surface === "mud" ? 0.72 : surface === "sand" ? 0.84 : 1) / (1 + Math.abs(player.speed) * 0.021) *
-    clamp(Math.abs(player.speed) / 9, 0, 1) * (player.speed < 0 ? -1 : 1);
+  var steerRate = steer * 1.95 * vehCfg().steer * (surface === "mud" ? 0.72 : surface === "sand" ? 0.84 : 1) / (1 + Math.abs(player.speed) * 0.021) *
+    clamp(Math.abs(player.speed) / 9, vehicleKind === "para" ? 0.55 : 0, 1) * (player.speed < 0 ? -1 : 1);
   player.heading += steerRate * dt;
   player.steerVis = lerp(player.steerVis, steer, dt * 7);
 
@@ -3980,11 +4277,14 @@ function stepPlayer(dt) {
   var near = collidersNear((prevX + player.pos.x) / 2, (prevZ + player.pos.z) / 2, _nearColliders);
   for (var ci = 0; ci < near.length; ci++) {
     var c = near[ci];
-    var hit = sweptHit(prevX, prevZ, player.pos.x, player.pos.z, c.x, c.z, c.r + 0.95);
+    var hit = (vehicleKind === "para" && vehicleAlt > 9) ? null : sweptHit(prevX, prevZ, player.pos.x, player.pos.z, c.x, c.z, c.r + vehCfg().radius);
     if (hit) {
+      var wasInside = Math.hypot(prevX - c.x, prevZ - c.z) < c.r + vehCfg().radius;
       player.pos.x = hit.x; player.pos.z = hit.z;
-      if (Math.abs(player.speed) > 6) { thudSound(Math.abs(player.speed)); G.shake = Math.min(0.5, Math.abs(player.speed) * 0.02); }
-      player.speed *= 0.42;
+      if (!wasInside) {
+        if (Math.abs(player.speed) > 6) { thudSound(Math.abs(player.speed)); G.shake = Math.min(0.5, Math.abs(player.speed) * 0.02); }
+        player.speed *= 0.42;
+      }
     }
   }
   /* traffic bump: 40 cars, linear scan with cheap axis reject beats a
@@ -3992,20 +4292,25 @@ function stepPlayer(dt) {
   for (var ti = 0; ti < traffic.length; ti++) {
     var car = traffic[ti];
     if (!car.eligible) continue;
-    var minDist = car.radius + 0.9;
+    var minDist = car.radius + vehCfg().radius;
     var cdx = player.pos.x - car.group.position.x, cdz = player.pos.z - car.group.position.z;
     if (cdx > minDist + 3 || cdx < -minDist - 3 || cdz > minDist + 3 || cdz < -minDist - 3) continue;
     var thit = sweptHit(prevX, prevZ, player.pos.x, player.pos.z,
       car.group.position.x, car.group.position.z, minDist);
     if (thit) {
+      var wasInCar = Math.hypot(prevX - car.group.position.x, prevZ - car.group.position.z) < minDist;
       player.pos.x = thit.x; player.pos.z = thit.z;
-      if (Math.abs(player.speed) > 5) { thudSound(Math.abs(player.speed)); G.shake = Math.min(0.55, Math.abs(player.speed) * 0.022); }
-      player.speed *= 0.38;
+      if (!wasInCar) {
+        if (Math.abs(player.speed) > 5) { thudSound(Math.abs(player.speed)); G.shake = Math.min(0.55, Math.abs(player.speed) * 0.022); }
+        player.speed *= 0.38;
+      }
     }
   }
 
   var ground2 = groundAt(player.pos.x, player.pos.z, _groundB);
-  var targetY = surface === "water" ? Math.max(ground2.y, -0.28) : ground2.y;
+  var targetY = vehicleKind === "para" ? Math.max(ground2.y, 0) + vehicleAlt :
+    (vehicleKind === "boat" || vehicleKind === "surf") ? (surface === "water" ? 0.12 : ground2.y) :
+    surface === "water" ? Math.max(ground2.y, -0.28) : ground2.y;
   player.groundY = targetY;
   player.pos.y += (targetY - player.pos.y) * Math.min(1, dt * 11);
 
@@ -4023,6 +4328,7 @@ function stepPlayer(dt) {
   riderGroup.position.y = bob * 0.7;
   wheelF.rotation.x += player.speed * dt / 0.55;
   wheelR.rotation.x += player.speed * dt / 0.55;
+  updateVehiclePose(dt, surface);
 
   var springK = 105, springD = 8.5;
   var antennaTargetX = clamp(player.accelVis * 0.011, -0.32, 0.2) + Math.sin(G.elapsed * 29) * 0.018 * speedRatio;
@@ -4075,7 +4381,7 @@ function stepPlayer(dt) {
     }
   }
 
-  updateTrails(dt, surface, fx, fz);
+  if (vehicleKind === "moped" || vehicleKind === "truck") updateTrails(dt, surface, fx, fz); else trailLast = null;
 
   /* landmark collection */
   for (var li = 0; li < LANDMARKS.length; li++) {
@@ -4474,6 +4780,7 @@ function buildWorld() {
     }],
     ["Warming up the moped…", function () {
       buildMoped();
+      buildVehicles();
       buildTraffic(ringRoadRef);
       buildBirds();
       buildClouds();
